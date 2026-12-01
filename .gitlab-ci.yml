@@ -1,0 +1,139 @@
+# Pipeline CI/CD de la API "To-Do List" (Spring Boot + Gradle)
+#
+# Variables que hay que crear en GitLab (Settings > CI/CD > Variables):
+#   AWS_KEY   -> tipo "File": contenido de la clave privada .pem de la instancia EC2
+#   EC2_HOST  -> IP publica o DNS de la instancia EC2 (ej. 3.145.138.105)
+#   EC2_USER  -> (opcional) usuario SSH, por defecto "ubuntu"
+
+stages:
+  - build
+  - test
+  - quality
+  - packing
+  - deploy
+  - verify
+
+variables:
+  JAR_NAME: "to-do-list-api-0.0.1-SNAPSHOT.jar"
+  REMOTE_DIR: "/home/ubuntu/to-do-list-api"
+  APP_PORT: "8080"
+  GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle"
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+
+# Configuracion comun para los jobs que usan Java/Gradle
+.gradle_job:
+  image: eclipse-temurin:17-jdk
+  before_script:
+    - chmod +x ./gradlew
+  cache:
+    key: gradle-$CI_COMMIT_REF_SLUG
+    paths:
+      - .gradle/wrapper
+      - .gradle/caches
+
+# Configuracion comun para los jobs que se conectan por SSH a EC2
+.ssh_job:
+  image: alpine:3.20
+  before_script:
+    # Instalar SSH
+    - apk update && apk add --no-cache openssh-client
+    - echo "Ajustando los permisos de la clave"
+    - chmod 600 "$AWS_KEY"
+    - export EC2_USER="${EC2_USER:-ubuntu}"
+    - export SSH_OPTS="-o StrictHostKeyChecking=no -i $AWS_KEY"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# 1) Etapa de compilacion
+build:
+  extends: .gradle_job
+  stage: build
+  script:
+    - echo "Compilando el proyecto y generando el jar ejecutable"
+    - ./gradlew clean bootJar
+    - ls -lh build/libs/$JAR_NAME
+  artifacts:
+    paths:
+      - build/libs/$JAR_NAME
+    expire_in: 1 week
+
+# 2) Etapa de pruebas unitarias
+test:
+  extends: .gradle_job
+  stage: test
+  script:
+    - echo "Ejecutando pruebas unitarias"
+    - ./gradlew test
+  artifacts:
+    when: always
+    reports:
+      junit: build/test-results/test/*.xml
+    paths:
+      - build/reports/tests/test
+      - build/reports/jacoco/test
+    expire_in: 1 week
+
+# 3) Etapa de calidad: estilo de codigo (Checkstyle) y cobertura minima (JaCoCo)
+quality:
+  extends: .gradle_job
+  stage: quality
+  script:
+    - echo "Revisando estilo de codigo con Checkstyle"
+    - ./gradlew checkstyleMain checkstyleTest
+    - echo "Verificando cobertura minima de pruebas (70%)"
+    - ./gradlew jacocoTestCoverageVerification
+  artifacts:
+    when: always
+    paths:
+      - build/reports/checkstyle
+    expire_in: 1 week
+
+# 4) Etapa de empaquetado: copia el jar generado en "build" a la instancia EC2
+packing:
+  stage: packing
+  extends: .ssh_job
+  needs: [build, test, quality]
+  script:
+    - echo "Conectando a EC2 para copiar la nueva version de la aplicacion"
+    - ssh $SSH_OPTS $EC2_USER@$EC2_HOST "mkdir -p $REMOTE_DIR"
+    - scp $SSH_OPTS build/libs/$JAR_NAME $EC2_USER@$EC2_HOST:$REMOTE_DIR/api.jar
+
+# 5) Etapa de despliegue: reinicia la API en EC2
+deploy:
+  stage: deploy
+  extends: .ssh_job
+  needs: [packing]
+  script:
+    - echo "Conectando a EC2 para desplegar la aplicacion"
+    - echo "Detiene cualquier instancia previa de la API en ejecucion"
+    # El patron [a]pi.jar evita que pkill se mate a si mismo
+    - ssh $SSH_OPTS $EC2_USER@$EC2_HOST "pkill -f '[a]pi.jar' || true"
+    - echo "Ejecuta la nueva version en segundo plano"
+    - ssh $SSH_OPTS $EC2_USER@$EC2_HOST "cd $REMOTE_DIR && nohup java -jar api.jar > app.log 2>&1 < /dev/null &"
+  environment:
+    name: production
+    url: http://$EC2_HOST:$APP_PORT/api/tasks
+
+# 6) Etapa de verificacion: comprueba que la API responde despues del despliegue
+verify:
+  stage: verify
+  image: alpine:3.20
+  needs: [deploy]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - echo "Esperando a que la API arranque en http://$EC2_HOST:$APP_PORT/health"
+    - |
+      for i in $(seq 1 20); do
+        if curl -sf "http://$EC2_HOST:$APP_PORT/health"; then
+          echo ""
+          echo "La API esta en linea"
+          exit 0
+        fi
+        echo "Intento $i: aun no responde, reintentando en 5 s"
+        sleep 5
+      done
+      echo "La API no respondio a tiempo"
+      exit 1
